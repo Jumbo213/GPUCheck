@@ -18,9 +18,9 @@ func total(_ items: [Double]) -> Double? { items.isEmpty ? nil : items.reduce(0,
 func powerRatio(_ gpus: [GPUMetric]) -> Double { guard let limit = total(gpus.compactMap(\.powerLimit)), limit > 0, let draw = total(gpus.compactMap(\.powerDraw)) else { return 0 }; return draw / limit }
 
 enum AppPage: String, CaseIterable {
-    case overview = "运行概览", history = "历史趋势", processes = "进程与文件", servers = "服务器管理"
-    var icon: String { switch self { case .overview: return "square.grid.2x2"; case .history: return "chart.xyaxis.line"; case .processes: return "terminal"; case .servers: return "server.rack" } }
-    var subtitle: String { switch self { case .overview: return "让每一份算力，清晰可见。"; case .history: return "回看负载变化，掌握运行节奏。"; case .processes: return "查看 GPU 正在运行的任务与相关文件。"; case .servers: return "连接你的算力，随时切换。" } }
+    case overview = "运行概览", history = "历史趋势", processes = "进程与文件", inference = "模型推理", servers = "服务器管理"
+    var icon: String { switch self { case .overview: return "square.grid.2x2"; case .history: return "chart.xyaxis.line"; case .processes: return "terminal"; case .inference: return "cpu"; case .servers: return "server.rack" } }
+    var subtitle: String { switch self { case .overview: return "让每一份算力，清晰可见。"; case .history: return "回看负载变化，掌握运行节奏。"; case .processes: return "查看 GPU 正在运行的任务与相关文件。"; case .inference: return "选择模型，启动 vLLM API 服务。"; case .servers: return "连接你的算力，随时切换。" } }
 }
 struct ServerEditorItem: Identifiable { var id = UUID(); var server: Server? }
 struct GPUSelection: Identifiable { let id = UUID(); let gpu: GPUMetric; let snapshot: Snapshot }
@@ -49,6 +49,8 @@ struct ContentView: View {
                         case .overview: overview
                         case .history: historyPage
                         case .processes: processPage
+                        case .inference:
+                            if let server = store.selectedServer { InferencePanel(server: server).id(server.id) } else { Text("请先添加服务器") }
                         case .servers: serverPage
                         }
                     }.padding(28)
@@ -64,6 +66,7 @@ struct ContentView: View {
                 switch args[index + 1] {
                 case "processes": page = .processes
                 case "history": page = .history
+                case "inference": page = .inference
                 case "servers": page = .servers
                 default: break
                 }

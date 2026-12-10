@@ -54,39 +54,48 @@ struct SSHClient: Sendable {
         }.value
     }
 
+    static func sshProcess(_ server: Server, forward: Bool) throws -> (Process, [String]) {
+        try validate(server)
+        let fm = FileManager.default
+        let support = Self.applicationDirectory
+        try fm.createDirectory(at: support, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        let knownHostsPath = support.appendingPathComponent("known_hosts").path
+        let quotedKnownHosts = "\"" + knownHostsPath.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        var arguments = [
+            "-T", "-o", forward ? "ClearAllForwardings=no" : "ClearAllForwardings=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+            "-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=1", "-o", "ServerAliveInterval=5",
+            "-o", "ServerAliveCountMax=2", "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "UserKnownHostsFile=\(quotedKnownHosts)",
+            "-o", "LogLevel=ERROR", "-o", "NumberOfPasswordPrompts=1", "-o", "PermitLocalCommand=no",
+            "-p", String(server.port)
+        ]
+        if !server.identityPath.isEmpty { arguments += ["-i", (server.identityPath as NSString).expandingTildeInPath] }
+        var environment = ProcessInfo.processInfo.environment
+        // Give launchd-started GUI apps the standard ssh-agent socket when available.
+        let hasPassword = (try? SSHKeychain.read(account: server.id.uuidString)) != nil
+        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/GPUCheckAskPass").path
+        if hasPassword && fm.isExecutableFile(atPath: helper) {
+            arguments += ["-o", "BatchMode=no"]
+            environment["SSH_ASKPASS"] = helper
+            environment["SSH_ASKPASS_REQUIRE"] = "force"
+            environment["DISPLAY"] = ":0"
+            environment["GPUCHECK_KEYCHAIN_ACCOUNT"] = server.id.uuidString
+        } else {
+            arguments += ["-o", "BatchMode=yes"]
+        }
+        if forward {
+            // Ignore configured RemoteForward/LocalForward directives for this dedicated tunnel.
+            arguments.insert(contentsOf: ["-F", "/dev/null"], at: 0)
+        }
+        process.environment = environment
+        return (process, arguments)
+    }
+
     private static func runBlocking(_ server: Server, script: String, timeout: TimeInterval) throws -> Data {
-            let fm = FileManager.default
-            let support = Self.applicationDirectory
-            try fm.createDirectory(at: support, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-            let knownHostsPath = support.appendingPathComponent("known_hosts").path
-            let quotedKnownHosts = "\"" + knownHostsPath.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
-            var arguments = [
-                "-T", "-o", "ClearAllForwardings=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none",
-                "-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=1", "-o", "ServerAliveInterval=5",
-                "-o", "ServerAliveCountMax=2", "-o", "StrictHostKeyChecking=accept-new",
-                "-o", "UserKnownHostsFile=\(quotedKnownHosts)",
-                "-o", "LogLevel=ERROR", "-o", "NumberOfPasswordPrompts=1", "-o", "PermitLocalCommand=no",
-                "-p", String(server.port)
-            ]
-            if !server.identityPath.isEmpty { arguments += ["-i", (server.identityPath as NSString).expandingTildeInPath] }
-            var environment = ProcessInfo.processInfo.environment
-            // Give launchd-started GUI apps the standard ssh-agent socket when available.
-            let hasPassword = (try? SSHKeychain.read(account: server.id.uuidString)) != nil
-            let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/GPUCheckAskPass").path
-            if hasPassword && fm.isExecutableFile(atPath: helper) {
-                arguments += ["-o", "BatchMode=no"]
-                environment["SSH_ASKPASS"] = helper
-                environment["SSH_ASKPASS_REQUIRE"] = "force"
-                environment["DISPLAY"] = ":0"
-                environment["GPUCHECK_KEYCHAIN_ACCOUNT"] = server.id.uuidString
-            } else {
-                arguments += ["-o", "BatchMode=yes"]
-            }
-            arguments += ["--", "\(server.user)@\(server.host)", "python3 -"]
-            process.arguments = arguments
-            process.environment = environment
+        let (process, arguments) = try sshProcess(server, forward: false)
+            process.arguments = arguments + ["--", "\(server.user)@\(server.host)", "python3 -"]
             let input = Pipe(), output = Pipe(), errors = Pipe()
             process.standardInput = input; process.standardOutput = output; process.standardError = errors
             let collector = SSHOutputCollector()

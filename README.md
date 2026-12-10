@@ -13,6 +13,12 @@ GPUCheck 是一个通过 SSH 监控远端 Linux 服务器 NVIDIA GPU 的原生 m
 
 历史图表可读取更换 GPU UUID 前的记录，服务器离线时以最后采样时间为终点显示已保存的曲线。
 
+## vLLM 模型推理
+
+在「模型推理」中切换服务器，选择扫描到的语言或多模态生成模型，点击「启动 API」。扫描范围为 `/vepfs` 和 `/vepfs/models` 的直接子目录，跳过名称含 235B 的目录。启动程序使用远端 PATH 中的 vllm 或 `/vepfs/code/gpucheck-vllm/bin/vllm`。实际可加载的架构取决于远端安装的 vLLM 版本。
+
+服务就绪后，可以复制本机 Base URL、模型 ID 和本次服务的 API Key，或直接输入提示词发送测试请求。SSH 隧道仅监听本机回环地址。退出 GPUCheck 会关闭本机访问通道，远端服务可通过「停止服务」释放显存。
+
 ## 安装
 
 从 GitHub Releases 下载通用 DMG，打开后将 GPUCheck 拖入 Applications。支持 macOS 14 及以上的 Apple Silicon 和 Intel Mac。本版本尚未做 Apple 公证，首次打开如被拦截，可参照 [Apple 的打开说明](https://support.apple.com/zh-cn/102445)。

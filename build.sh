@@ -31,6 +31,7 @@ esac
 mkdir -p "$build_dir" "$output_dir"
 app_dir="$build_dir/GPUCheck.app"
 mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
+cp "$project_dir/Resources/inference.py" "$app_dir/Contents/Resources/"
 cp "$project_dir/Resources/Info.plist" "$app_dir/Contents/Info.plist"
 if [[ ! -f "$project_dir/Resources/AppIcon.icns" ]]; then
   echo "Missing Resources/AppIcon.icns; finish generating the application icon first." >&2

@@ -14,6 +14,7 @@ struct GPUCheckApp: App {
         WindowGroup {
             ContentView(store: store, idle: idle)
                 .frame(minWidth: 1080, minHeight: 740)
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in InferenceTunnels.shared.closeAll() }
                 .preferredColorScheme(.light)
                 .task { store.start(); await captureRequestedWindowIfNeeded() }
         }
