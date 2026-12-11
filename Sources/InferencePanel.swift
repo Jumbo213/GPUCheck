@@ -9,6 +9,9 @@ private struct InferenceReply: Decodable {
     var total: Int?
     var models: [String]?
     var model: String?
+    var apiModel: String?
+    var path: String?
+    var runID: String?
     var port: Int?
     var key: String?
     var message: String?
@@ -57,7 +60,9 @@ private func inferenceRequest(_ server: Server, _ action: String, _ path: String
         }
         close(server.id)
         let (process, args) = try SSHClient.sshProcess(server, forward: true)
-        let local = Int.random(in: 49152...65535)
+        let preference = "GPUCheck.inference.port." + server.id.uuidString
+        let saved = UserDefaults.standard.integer(forKey: preference)
+        let local = (1024...65535).contains(saved) ? saved : Int.random(in: 49152...65535)
         process.arguments = args + ["-o", "ExitOnForwardFailure=yes", "-N", "-L", "127.0.0.1:\(local):127.0.0.1:\(port)", "--", "\(server.user)@\(server.host)"]
         process.standardInput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
@@ -77,13 +82,14 @@ private func inferenceRequest(_ server: Server, _ action: String, _ path: String
                (response as? HTTPURLResponse)?.statusCode == 200,
                let info = try? JSONDecoder().decode(ModelList.self, from: data),
                info.data.contains(where: { $0.id == model }), process.isRunning {
+                UserDefaults.standard.set(local, forKey: preference)
                 connected = true
                 close(server.id)
                 entries[server.id] = Entry(process: process, local: local, remote: port, server: server)
                 return base
             }
         }
-        throw GPUCheckError("远端模型已启动，但本机 SSH 端口转发未就绪。请检查服务器是否允许 SSH 转发。")
+        throw GPUCheckError("远端模型已启动，本机连接失败。请检查端口 \(local) 是否被占用，以及服务器是否允许 SSH 转发。")
     }
 
     private struct ModelList: Decodable {
@@ -102,10 +108,12 @@ struct InferencePanel: View {
     @State private var key = ""
     @State private var model = ""
     @State private var prompt = ""
-    @State private var answer = ""
+    @State private var turns: [ChatTurn] = []
+    @State private var apiModel = ""
+    @State private var runID: String?
+    @AppStorage("GPUCheck.inference.thinking") private var thinking = false
     @State private var generation: Task<Void, Never>?
     @State private var limit = 2048
-    @State private var resultNote = ""
     @State private var stage = ""
     @State private var started: Date?
     @State private var progress: InferenceReply?
@@ -158,7 +166,10 @@ struct InferencePanel: View {
             if !message.isEmpty { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
             if !base.isEmpty {
                 valueRow("本机 Base URL", base)
-                valueRow("模型 ID", model)
+                valueRow("模型 ID", apiModel)
+                if apiModel != "Qwen" {
+                    Text("当前为旧版服务，重新启动后模型 ID 将固定为 Qwen。").foregroundStyle(Color.muted)
+                }
                 HStack {
                     Text("API Key").bold()
                     Text(reveal ? key : "sk-••••••••").font(.system(.body, design: .monospaced))
@@ -166,7 +177,39 @@ struct InferencePanel: View {
                     Button("复制密钥") { copy(key) }
                 }
                 Divider()
-                TextField("输入提示词", text: $prompt, axis: .vertical).lineLimit(2...6)
+                HStack {
+                    Text("测试对话").font(.headline)
+                    Spacer()
+                    Toggle("思考模式", isOn: $thinking)
+                        .toggleStyle(.switch).controlSize(.small).tint(Color.accent)
+                        .help("对下一条请求生效，具体行为取决于模型的聊天模板。")
+                        .disabled(generation != nil)
+                    Button("新对话") {
+                        turns.removeAll()
+                        prompt = ""
+                    }.disabled(generation != nil || (turns.isEmpty && prompt.isEmpty))
+                }
+                ForEach(turns) { turn in
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(turn.prompt).textSelection(.enabled)
+                            .padding(12).background(Color.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                        if !turn.answer.isEmpty {
+                            HStack {
+                                Text(apiModel).font(.headline)
+                                Spacer()
+                                Text("\(turn.answer.count) 字符").foregroundStyle(Color.muted)
+                                Button("复制全文") { copy(turn.answer) }
+                            }
+                            Text(turn.answer).textSelection(.enabled).lineSpacing(5)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(15).background(Color.canvas, in: RoundedRectangle(cornerRadius: 12))
+                        }
+                        if !turn.note.isEmpty { Text(turn.note).foregroundStyle(Color.muted).textSelection(.enabled) }
+                    }
+                }
+                TextField(turns.isEmpty ? "输入提示词" : "继续提问", text: $prompt, axis: .vertical).lineLimit(2...6)
                 HStack {
                     Picker("最大输出", selection: $limit) {
                         Text("1,024 tokens").tag(1024)
@@ -184,23 +227,6 @@ struct InferencePanel: View {
                             .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
-                if model.lowercased().contains("qwen") {
-                    Text("测试请求优先直接回答，支持此选项的 Qwen 模型会关闭思考模式。")
-                        .font(.caption).foregroundStyle(Color.muted)
-                }
-                if !answer.isEmpty {
-                    HStack {
-                        Text("模型回复").font(.headline)
-                        Spacer()
-                        Text("\(answer.count) 字符").foregroundStyle(Color.muted)
-                        Button("复制全文") { copy(answer) }
-                    }
-                    Text(answer).textSelection(.enabled).lineSpacing(5)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(15).background(Color.canvas, in: RoundedRectangle(cornerRadius: 12))
-                }
-                if !resultNote.isEmpty { Text(resultNote).foregroundStyle(Color.muted) }
             }
         }.padding(20).frame(maxWidth: .infinity, alignment: .leading).cardStyle()
         .onDisappear { generation?.cancel() }
@@ -215,22 +241,31 @@ struct InferencePanel: View {
 
     @MainActor private func infer() async {
         defer { generation = nil }
-        let serviceKey = key
-        answer = ""
-        resultNote = ""
+        let question = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !question.isEmpty else { return }
+        let history = turns
+        let turn = ChatTurn(prompt: question)
+        turns.append(turn)
+        prompt = ""
+        let index = turns.count - 1
         do {
-            let request = try InferenceStream.request(base: base, key: key, model: model, prompt: prompt, limit: limit)
+            let request = try InferenceStream.request(base: base, key: key, model: apiModel,
+                                                      prompt: question, history: history, thinking: thinking, limit: limit)
             let finish = try await InferenceStream.read(request) { text in
-                if key == serviceKey { answer = text }
+                if turns.last?.id == turn.id { turns[index].answer = text }
             }
-            guard key == serviceKey else { return }
+            try Task.checkCancellation()
+            guard turns.last?.id == turn.id else { return }
+            turns[index].completed = true
             if finish == "length" {
-                resultNote = "已达到输出或上下文长度上限。可调高最大输出或缩短提示词后重新发送。"
-            } else if answer.isEmpty {
-                resultNote = "模型未返回正文。"
+                turns[index].note = "已达到长度上限。可调高最大输出，或新建对话以释放上下文。"
+            } else if turns[index].answer.isEmpty {
+                turns[index].note = "模型未返回正文。"
             }
         } catch {
-            if key == serviceKey { resultNote = Task.isCancelled ? "已停止生成" : error.localizedDescription }
+            guard turns.last?.id == turn.id else { return }
+            turns[index].note = Task.isCancelled ? "已停止生成" : error.localizedDescription
+            if !Task.isCancelled && prompt.isEmpty { prompt = question }
         }
     }
 
@@ -263,19 +298,24 @@ struct InferencePanel: View {
             try Task.checkCancellation()
             if let name = reply.model, reply.phase != "failed" {
                 model = name
-                if let path = models.first(where: { URL(fileURLWithPath: $0).lastPathComponent == name }) {
+                if let path = reply.path ?? models.first(where: { URL(fileURLWithPath: $0).lastPathComponent == name }) {
                     selected = path
                 }
             }
             if let port = reply.port, let secret = reply.key, let name = reply.model {
+                let served = reply.apiModel ?? name
+                if runID != reply.runID || key != secret || model != name {
+                    clearService()
+                }
                 if base.isEmpty || key != secret {
                     phase = "connecting"
                     stage = "正在验证本机 SSH 通道"
                     progress = nil
                     if started == nil { started = Date() }
                 }
-                let endpoint = try await InferenceTunnels.shared.connect(server, port: port, key: secret, model: name)
-                if !key.isEmpty && key != secret { clearService() }
+                let endpoint = try await InferenceTunnels.shared.connect(server, port: port, key: secret, model: served)
+                apiModel = served
+                runID = reply.runID
                 base = endpoint
                 key = secret
                 phase = "ready"
@@ -320,7 +360,9 @@ struct InferencePanel: View {
         base = ""
         key = ""
         reveal = false
-        answer = ""
-        resultNote = ""
+        turns.removeAll()
+        prompt = ""
+        runID = nil
+        apiModel = ""
     }
 }

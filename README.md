@@ -17,7 +17,9 @@ GPUCheck 是一个通过 SSH 监控远端 Linux 服务器 NVIDIA GPU 的原生 m
 
 在「模型推理」中切换服务器，选择扫描到的语言或多模态生成模型，点击「启动 API」。扫描范围为 `/vepfs` 和 `/vepfs/models` 的直接子目录，跳过名称含 235B 的目录。启动程序使用远端 PATH 中的 vllm 或 `/vepfs/code/gpucheck-vllm/bin/vllm`。实际可加载的架构取决于远端安装的 vLLM 版本。
 
-服务就绪后，可以复制本机 Base URL、模型 ID 和本次服务的 API Key，或直接输入提示词发送测试请求。SSH 隧道仅监听本机回环地址。退出 GPUCheck 会关闭本机访问通道，远端服务可通过「停止服务」释放显存。
+每台服务器在这台 Mac 上使用固定的 Base URL。停止服务再切换模型或重启时，GPUCheck 复用已保存的端口与 API Key。对外模型 ID 为 `Qwen`，模型选择器显示真实权重目录。旧版服务需重启一次以应用新 ID。密钥保存在远端用户的 `~/.cache/GPUCheck/inference/endpoint.json` 中，仅该用户可读写。
+
+测试对话会按顺序发送本轮之前已完成的问答。「思考模式」在下一次请求生效，具体效果取决于模型聊天模板。「新对话」会清空当前上下文。SSH 隧道仅监听本机回环地址。退出 GPUCheck 会关闭本机访问通道，远端服务可通过「停止服务」释放显存。
 
 ## 安装
 

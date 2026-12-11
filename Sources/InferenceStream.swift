@@ -1,5 +1,21 @@
 import Foundation
 
+struct ChatTurn: Identifiable {
+    let id = UUID()
+    let prompt: String
+    var answer = ""
+    var note = ""
+    var completed = false
+
+    var context: [[String: String]] {
+        guard completed, !answer.isEmpty else { return [] }
+        // Some chat templates put internal reasoning inline before the final reply.
+        let reply = answer.components(separatedBy: "</think>").last ?? answer
+        guard !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        return [["role": "user", "content": prompt], ["role": "assistant", "content": reply]]
+    }
+}
+
 struct InferenceStream {
     private struct Chunk: Decodable {
         struct Choice: Decodable {
@@ -13,17 +29,18 @@ struct InferenceStream {
         let error: Failure?
     }
 
-    static func request(base: String, key: String, model: String, prompt: String, limit: Int) throws -> URLRequest {
+    static func request(base: String, key: String, model: String, prompt: String,
+                        history: [ChatTurn], thinking: Bool, limit: Int) throws -> URLRequest {
         guard let url = URL(string: base + "/chat/completions") else { throw GPUCheckError("推理地址无效") }
         var request = URLRequest(url: url, timeoutInterval: 300)
         request.httpMethod = "POST"
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        var body: [String: Any] = ["model": model, "stream": true,
-                                   "messages": [["role": "user", "content": prompt]]]
-        if model.lowercased().contains("qwen") {
-            body["chat_template_kwargs"] = ["enable_thinking": false]
-        }
+        let messages = history.flatMap(\.context) + [["role": "user", "content": prompt]]
+        var body: [String: Any] = [
+            "model": model, "stream": true, "messages": messages,
+            "chat_template_kwargs": ["enable_thinking": thinking]
+        ]
         if limit > 0 { body["max_tokens"] = limit }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         return request

@@ -65,7 +65,28 @@ def devices(size):
     raise RuntimeError("可用 GPU 不足。需要利用率低于 20%、至少 90% 显存空闲的 GPU 来加载所选权重。")
 
 
-def start(path):
+def endpoint(state):
+    # Called under the per-user lock, including before removing a legacy run.
+    file = STATE / "endpoint.json"
+    if file.exists():
+        saved = json.loads(file.read_text())
+        if not isinstance(saved.get("key"), str) or not saved["key"].startswith("sk-"):
+            raise ValueError("无法读取已保存的 API Key，请检查 endpoint.json。")
+        return saved
+    if state:
+        saved = {"key": state["key"], "port": state["port"]}
+    else:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            saved = {"key": "sk-" + secrets.token_urlsafe(32), "port": sock.getsockname()[1]}
+    tmp = STATE / "endpoint.tmp"
+    tmp.write_text(json.dumps(saved))
+    tmp.chmod(0o600)
+    tmp.replace(file)
+    return saved
+
+
+def start(path, previous):
     models = catalog()
     if path not in models:
         raise ValueError("模型已移动或缺少权重，请刷新列表。")
@@ -74,22 +95,26 @@ def start(path):
                     if item and os.access(item, os.X_OK)), None)
     if not command:
         raise RuntimeError("未找到可执行的 vllm，请安装到 PATH 或 /vepfs/code/gpucheck-vllm/bin/vllm。")
+    saved = endpoint(previous)
+    port, key = saved["port"], saved["key"]
     with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    key = "sk-" + secrets.token_urlsafe(32)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError as error:
+            raise RuntimeError(f"固定端口 {port} 正被占用，请稍后重试。") from error
     model = Path(path).name
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(cards), VLLM_API_KEY=key,
                HF_HUB_OFFLINE="1", TOKENIZERS_PARALLELISM="false")
     args = [command, "serve", path, "--host", "127.0.0.1", "--port", str(port),
-            "--served-model-name", model, "--tensor-parallel-size", str(len(cards)),
+            "--served-model-name", "Qwen", "--tensor-parallel-size", str(len(cards)),
             "--gpu-memory-utilization", "0.85", "--max-model-len", "4096"]
     with (STATE / "service.log").open("w") as log:
         proc = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=log,
                                 stderr=subprocess.STDOUT, start_new_session=True)
     try:
         ticks = Path(f"/proc/{proc.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
-        state = dict(started=time.time(), pid=proc.pid, ticks=ticks, port=port, key=key, model=model)
+        state = dict(started=time.time(), pid=proc.pid, ticks=ticks, port=port, key=key, model=model, apiModel="Qwen", path=path)
         tmp = STATE / "state.tmp"
         tmp.write_text(json.dumps(state))
         tmp.replace(STATE / "state.json")
@@ -160,6 +185,8 @@ def run(request):
         fcntl.flock(lock, fcntl.LOCK_EX)
         file = STATE / "state.json"
         state = json.loads(file.read_text()) if file.exists() else {}
+        if state:
+            endpoint(state)
         if action == "stop":
             if live(state):
                 os.killpg(state["pid"], signal.SIGTERM)
@@ -174,7 +201,7 @@ def run(request):
         if action == "start":
             if live(state):
                 raise ValueError("已有推理服务在运行，请先停止。")
-            state = start(request["path"])
+            state = start(request["path"], state)
         if not state:
             return {"phase": "idle"}
         if not live(state):
@@ -190,8 +217,12 @@ def run(request):
                     raise
             req = urllib.request.Request(url, headers={"Authorization": "Bearer " + state["key"]})
             with HTTP.open(req, timeout=2) as response:
-                if any(x["id"] == state["model"] for x in json.load(response)["data"]):
-                    return {k: state[k] for k in ("port", "key", "model")} | {"phase": "ready"}
+                api_model = state.get("apiModel", state["model"])
+                if any(x["id"] == api_model for x in json.load(response)["data"]):
+                    return {k: state[k] for k in ("port", "key", "model")} | {
+                        "phase": "ready", "apiModel": api_model, "path": state.get("path"),
+                        "runID": f"{state['pid']}-{state['ticks']}"
+                    }
         except OSError:
             pass
         return {"phase": "loading", "model": state["model"], **deployment_progress(state)}
