@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import signal
@@ -88,7 +89,7 @@ def start(path):
                                 stderr=subprocess.STDOUT, start_new_session=True)
     try:
         ticks = Path(f"/proc/{proc.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
-        state = dict(pid=proc.pid, ticks=ticks, port=port, key=key, model=model)
+        state = dict(started=time.time(), pid=proc.pid, ticks=ticks, port=port, key=key, model=model)
         tmp = STATE / "state.tmp"
         tmp.write_text(json.dumps(state))
         tmp.replace(STATE / "state.json")
@@ -97,6 +98,56 @@ def start(path):
             os.killpg(proc.pid, signal.SIGTERM)
         raise
     return state
+
+
+def log_tail():
+    try:
+        with (STATE / "service.log").open("rb") as log:
+            log.seek(max(0, os.fstat(log.fileno()).st_size - 65536))
+            return re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", log.read().decode(errors="replace"))
+    except OSError:
+        return ""
+
+
+def deployment_progress(state):
+    progress = {"stage": "正在启动 vLLM"}
+    if "started" in state:
+        progress["elapsed"] = max(0, int(time.time() - state["started"]))
+    for line in reversed(log_tail().lower().splitlines()):
+        if "application startup complete" in line or "starting vllm api server" in line:
+            progress["stage"] = "正在验证 API 鉴权"
+        elif "graph capturing finished" in line or "init engine (" in line:
+            progress["stage"] = "正在启动 API 服务"
+        elif "checkpoint shards" in line or "capturing cuda graph" in line:
+            progress["stage"] = "正在加载权重分片" if "shards" in line else "正在捕获 CUDA 图"
+            match = re.search(r"(\d+)\s*/\s*(\d+)\s*\[", line)
+            if match:
+                done, total = map(int, match.groups())
+                if 0 <= done <= total and total:
+                    progress.update(completed=done, total=total)
+        elif "torch.compile" in line or "compile range" in line or "compiling" in line:
+            progress["stage"] = "正在编译模型"
+        elif any(word in line for word in ("loading weights took", "model loading took", "kv cache", "warmup")):
+            progress["stage"] = "正在初始化缓存并预热"
+        elif "starting to load model" in line or "loading model weights" in line:
+            progress["stage"] = "正在读取模型权重"
+        elif "initializing a" in line or "resolved architecture" in line:
+            progress["stage"] = "正在初始化推理引擎"
+        else:
+            continue
+        break
+    return progress
+
+
+def failure_message():
+    log = log_tail().lower()
+    if "does not recognize this architecture" in log or "not supported for now" in log:
+        return "当前推理环境无法识别模型架构，请检查 Transformers 和 vLLM 版本。"
+    if "out of memory" in log or "free memory on device" in log:
+        return "GPU 可用显存不足，模型加载失败。"
+    if "address already in use" in log:
+        return "服务端口已被占用，请重新启动。"
+    return "vLLM 已退出。服务器日志位于 ~/.cache/GPUCheck/inference/service.log"
 
 
 def run(request):
@@ -127,7 +178,7 @@ def run(request):
         if not state:
             return {"phase": "idle"}
         if not live(state):
-            return {"phase": "failed", "message": "vLLM 已退出。服务器日志位于 ~/.cache/GPUCheck/inference/service.log"}
+            return {"phase": "failed", "model": state["model"], "message": failure_message()}
         url = f"http://127.0.0.1:{state['port']}/v1/models"
         try:
             # Refuse to present credentials if a runtime has silently disabled auth.
@@ -143,7 +194,7 @@ def run(request):
                     return {k: state[k] for k in ("port", "key", "model")} | {"phase": "ready"}
         except OSError:
             pass
-        return {"phase": "loading", "model": state["model"]}
+        return {"phase": "loading", "model": state["model"], **deployment_progress(state)}
 
 
 def main(request):

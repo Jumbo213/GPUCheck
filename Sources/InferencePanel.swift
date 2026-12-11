@@ -3,6 +3,10 @@ import AppKit
 
 private struct InferenceReply: Decodable {
     var phase: String?
+    var stage: String?
+    var elapsed: Int?
+    var completed: Int?
+    var total: Int?
     var models: [String]?
     var model: String?
     var port: Int?
@@ -99,7 +103,14 @@ struct InferencePanel: View {
     @State private var model = ""
     @State private var prompt = ""
     @State private var answer = ""
-    @State private var sending = false
+    @State private var generation: Task<Void, Never>?
+    @State private var limit = 2048
+    @State private var resultNote = ""
+    @State private var stage = ""
+    @State private var started: Date?
+    @State private var progress: InferenceReply?
+    @State private var lastFailure = ""
+    private var deploying: Bool { ["starting", "loading", "connecting"].contains(phase) }
     @State private var busy = false
     @State private var reveal = false
 
@@ -110,15 +121,40 @@ struct InferencePanel: View {
                 if models.isEmpty { Text("暂无可用模型").tag("") }
                 ForEach(models, id: \.self) { Text($0).tag($0) }
             }
+            .disabled(deploying || phase == "ready")
             HStack {
                 Button("刷新模型") { Task { await perform("list") } }
                 Button("启动 API") { Task { await perform("start") } }
                     .buttonStyle(.borderedProminent).disabled(selected.isEmpty || !["idle","failed"].contains(phase))
                 Button("停止服务") { Task { await perform("stop") } }
-                    .disabled(!["loading","ready","failed"].contains(phase))
+                    .disabled(!["loading","connecting","ready","failed"].contains(phase))
             }.disabled(busy)
-            Text(["checking":"正在连接", "idle":"未启动", "loading":"正在加载模型", "ready":"服务已就绪", "failed":"启动失败"][phase] ?? phase)
-                .font(.headline)
+            if deploying {
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack {
+                        Text(stage).font(.headline)
+                        Spacer()
+                        if let started {
+                            TimelineView(.periodic(from: .now, by: 1)) { context in
+                                let seconds = max(0, Int(context.date.timeIntervalSince(started)))
+                                Text(String(format: "已用时 %02d:%02d", seconds / 60, seconds % 60))
+                                    .monospacedDigit().foregroundStyle(Color.muted)
+                            }
+                        }
+                    }
+                    if let done = progress?.completed, let total = progress?.total, total > 0 {
+                        ProgressView(value: Double(done), total: Double(total)).tint(Color.accent)
+                        Text("\(done) / \(total)  ·  \(Int((Double(done) * 100 / Double(total)).rounded()))%")
+                            .monospacedDigit()
+                    } else {
+                        ProgressView().progressViewStyle(.linear).tint(Color.accent)
+                    }
+                    Text(model).foregroundStyle(Color.muted)
+                }.padding(15).background(Color.canvas, in: RoundedRectangle(cornerRadius: 12))
+            } else {
+                Text(["checking":"正在连接", "idle":"未启动", "ready":"服务已就绪", "failed":"启动失败"][phase] ?? phase)
+                    .font(.headline)
+            }
             if !message.isEmpty { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
             if !base.isEmpty {
                 valueRow("本机 Base URL", base)
@@ -129,43 +165,73 @@ struct InferencePanel: View {
                     Button(reveal ? "隐藏" : "显示") { reveal.toggle() }
                     Button("复制密钥") { copy(key) }
                 }
-                TextField("输入提示词", text: $prompt)
-                Button(sending ? "生成中…" : "发送测试请求") { Task { await infer() } }
-                    .disabled(sending || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                if !answer.isEmpty { Text(answer).textSelection(.enabled) }
+                Divider()
+                TextField("输入提示词", text: $prompt, axis: .vertical).lineLimit(2...6)
+                HStack {
+                    Picker("最大输出", selection: $limit) {
+                        Text("1,024 tokens").tag(1024)
+                        Text("2,048 tokens").tag(2048)
+                        Text("3,072 tokens").tag(3072)
+                        Text("服务端默认").tag(0)
+                    }.fixedSize().disabled(generation != nil)
+                    Spacer()
+                    if generation != nil {
+                        ProgressView().controlSize(.small)
+                        Button("停止生成") { generation?.cancel() }
+                    } else {
+                        Button("发送测试请求") { generation = Task { await infer() } }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                if model.lowercased().contains("qwen") {
+                    Text("测试请求优先直接回答，支持此选项的 Qwen 模型会关闭思考模式。")
+                        .font(.caption).foregroundStyle(Color.muted)
+                }
+                if !answer.isEmpty {
+                    HStack {
+                        Text("模型回复").font(.headline)
+                        Spacer()
+                        Text("\(answer.count) 字符").foregroundStyle(Color.muted)
+                        Button("复制全文") { copy(answer) }
+                    }
+                    Text(answer).textSelection(.enabled).lineSpacing(5)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(15).background(Color.canvas, in: RoundedRectangle(cornerRadius: 12))
+                }
+                if !resultNote.isEmpty { Text(resultNote).foregroundStyle(Color.muted) }
             }
         }.padding(20).frame(maxWidth: .infinity, alignment: .leading).cardStyle()
+        .onDisappear { generation?.cancel() }
         .task(id: server) {
             await perform("list")
             while !Task.isCancelled {
-                do { try await Task.sleep(nanoseconds: 4_000_000_000) } catch { return }
+                do { try await Task.sleep(nanoseconds: deploying ? 2_000_000_000 : 4_000_000_000) } catch { return }
                 await perform("status")
             }
         }
     }
 
     @MainActor private func infer() async {
-        guard !sending, let url = URL(string: base + "/chat/completions") else { return }
-        sending = true
-        defer { sending = false }
-        var request = URLRequest(url: url, timeoutInterval: 120)
-        request.httpMethod = "POST"
-        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        defer { generation = nil }
+        let serviceKey = key
+        answer = ""
+        resultNote = ""
         do {
-            let body: [String: Any] = ["model": model, "max_tokens": 256,
-                                       "messages": [["role": "user", "content": prompt]]]
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
-            let (data, response) = try await URLSession.shared.data(for: request)
-            let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-            guard (response as? HTTPURLResponse)?.statusCode == 200,
-                  let choices = json?["choices"] as? [[String: Any]],
-                  let message = choices.first?["message"] as? [String: Any] else {
-                throw GPUCheckError((json?["error"] as? [String: Any])?["message"] as? String ?? "推理请求失败")
+            let request = try InferenceStream.request(base: base, key: key, model: model, prompt: prompt, limit: limit)
+            let finish = try await InferenceStream.read(request) { text in
+                if key == serviceKey { answer = text }
             }
-            answer = [message["content"], message["reasoning_content"], message["reasoning"]]
-                .compactMap { $0 as? String }.first(where: { !$0.isEmpty }) ?? "模型返回了空回复"
-        } catch { answer = error.localizedDescription }
+            guard key == serviceKey else { return }
+            if finish == "length" {
+                resultNote = "已达到输出或上下文长度上限。可调高最大输出或缩短提示词后重新发送。"
+            } else if answer.isEmpty {
+                resultNote = "模型未返回正文。"
+            }
+        } catch {
+            if key == serviceKey { resultNote = Task.isCancelled ? "已停止生成" : error.localizedDescription }
+        }
     }
 
     private func valueRow(_ title: String, _ value: String) -> some View {
@@ -179,24 +245,82 @@ struct InferencePanel: View {
         guard !busy else { return }
         busy = true
         defer { busy = false }
+        if action == "start" {
+            phase = "starting"
+            model = URL(fileURLWithPath: selected).lastPathComponent
+            message = ""
+            lastFailure = ""
+            started = Date()
+            progress = nil
+            stage = "正在检查模型和 GPU 资源"
+        }
         do {
             if action == "list" {
                 models = try await inferenceRequest(server, "list").models ?? []
                 if !models.contains(selected) { selected = models.first ?? "" }
             }
             let reply = try await inferenceRequest(server, action == "list" ? "status" : action, selected)
-            phase = reply.phase ?? "idle"
-            if action != "status" || reply.message != nil || phase == "ready" { message = reply.message ?? "" }
+            try Task.checkCancellation()
+            if let name = reply.model, reply.phase != "failed" {
+                model = name
+                if let path = models.first(where: { URL(fileURLWithPath: $0).lastPathComponent == name }) {
+                    selected = path
+                }
+            }
             if let port = reply.port, let secret = reply.key, let name = reply.model {
-                base = try await InferenceTunnels.shared.connect(server, port: port, key: secret, model: name)
-                key = secret; model = name
+                if base.isEmpty || key != secret {
+                    phase = "connecting"
+                    stage = "正在验证本机 SSH 通道"
+                    progress = nil
+                    if started == nil { started = Date() }
+                }
+                let endpoint = try await InferenceTunnels.shared.connect(server, port: port, key: secret, model: name)
+                if !key.isEmpty && key != secret { clearService() }
+                base = endpoint
+                key = secret
+                phase = "ready"
+                started = nil
+                lastFailure = ""
+                message = ""
             } else {
                 InferenceTunnels.shared.close(server.id)
-                base = ""; key = ""; reveal = false
+                clearService()
+                phase = reply.phase ?? "idle"
+                if phase == "loading" {
+                    progress = reply
+                    stage = reply.stage ?? "正在加载模型"
+                    if let elapsed = reply.elapsed {
+                        let remoteStart = Date().addingTimeInterval(-Double(elapsed))
+                        started = min(started ?? remoteStart, remoteStart)
+                    } else if started == nil { started = Date() }
+                    lastFailure = ""
+                } else {
+                    started = nil
+                    progress = nil
+                }
+                if action == "stop" || action == "list" { lastFailure = "" }
+                message = lastFailure.isEmpty ? (reply.message ?? "") : lastFailure
             }
+        } catch is CancellationError {
+            return
         } catch {
             message = error.localizedDescription
-            base = ""; key = ""; reveal = false
+            if action == "start" {
+                phase = "failed"
+                lastFailure = message
+                started = nil
+            } else if phase == "connecting" {
+                stage = "等待本机连接，正在重试"
+            }
         }
+    }
+
+    @MainActor private func clearService() {
+        generation?.cancel()
+        base = ""
+        key = ""
+        reveal = false
+        answer = ""
+        resultNote = ""
     }
 }
