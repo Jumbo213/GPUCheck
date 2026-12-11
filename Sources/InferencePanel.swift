@@ -82,6 +82,7 @@ private func inferenceRequest(_ server: Server, _ action: String, _ path: String
                (response as? HTTPURLResponse)?.statusCode == 200,
                let info = try? JSONDecoder().decode(ModelList.self, from: data),
                info.data.contains(where: { $0.id == model }), process.isRunning {
+                try Task.checkCancellation()
                 UserDefaults.standard.set(local, forKey: preference)
                 connected = true
                 close(server.id)
@@ -119,7 +120,8 @@ struct InferencePanel: View {
     @State private var progress: InferenceReply?
     @State private var lastFailure = ""
     private var deploying: Bool { ["starting", "loading", "connecting"].contains(phase) }
-    @State private var busy = false
+    @State private var actionInProgress = false
+    @State private var statusTask: Task<Void, Never>?
     @State private var reveal = false
 
     var body: some View {
@@ -136,7 +138,7 @@ struct InferencePanel: View {
                     .buttonStyle(.borderedProminent).disabled(selected.isEmpty || !["idle","failed"].contains(phase))
                 Button("停止服务") { Task { await perform("stop") } }
                     .disabled(!["loading","connecting","ready","failed"].contains(phase))
-            }.disabled(busy)
+            }.disabled(actionInProgress)
             if deploying {
                 VStack(alignment: .leading, spacing: 9) {
                     HStack {
@@ -234,7 +236,15 @@ struct InferencePanel: View {
             await perform("list")
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: deploying ? 2_000_000_000 : 4_000_000_000) } catch { return }
-                await perform("status")
+                guard !actionInProgress else { continue }
+                let poll = Task { await perform("status") }
+                statusTask = poll
+                await withTaskCancellationHandler {
+                    await poll.value
+                } onCancel: {
+                    poll.cancel()
+                }
+                statusTask = nil
             }
         }
     }
@@ -277,9 +287,14 @@ struct InferencePanel: View {
         NSPasteboard.general.setString(value, forType: .string)
     }
     @MainActor private func perform(_ action: String) async {
-        guard !busy else { return }
-        busy = true
-        defer { busy = false }
+        guard !Task.isCancelled, !actionInProgress else { return }
+        // A user action supersedes an in-flight poll, including its tunnel check.
+        let foreground = action != "status"
+        if foreground {
+            statusTask?.cancel()
+            actionInProgress = true
+        }
+        defer { if foreground { actionInProgress = false } }
         if action == "start" {
             phase = "starting"
             model = URL(fileURLWithPath: selected).lastPathComponent
@@ -291,7 +306,9 @@ struct InferencePanel: View {
         }
         do {
             if action == "list" {
-                models = try await inferenceRequest(server, "list").models ?? []
+                let list = try await inferenceRequest(server, "list")
+                try Task.checkCancellation()
+                models = list.models ?? []
                 if !models.contains(selected) { selected = models.first ?? "" }
             }
             let reply = try await inferenceRequest(server, action == "list" ? "status" : action, selected)
@@ -314,6 +331,7 @@ struct InferencePanel: View {
                     if started == nil { started = Date() }
                 }
                 let endpoint = try await InferenceTunnels.shared.connect(server, port: port, key: secret, model: served)
+                try Task.checkCancellation()
                 apiModel = served
                 runID = reply.runID
                 base = endpoint
@@ -344,6 +362,7 @@ struct InferencePanel: View {
         } catch is CancellationError {
             return
         } catch {
+            guard !Task.isCancelled else { return }
             message = error.localizedDescription
             if action == "start" {
                 phase = "failed"
