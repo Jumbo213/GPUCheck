@@ -30,6 +30,7 @@ struct ContentView: View {
     @ObservedObject var store: MonitorStore
     @ObservedObject var idle: IdleGuardManager
     @State private var page: AppPage = .overview
+    @State private var hoveredPage: AppPage?
     @State private var editor: ServerEditorItem?
     @State private var gpuSelection: GPUSelection?
     @State private var processSelection: ProcessSelection?
@@ -110,10 +111,18 @@ struct ContentView: View {
                         Text(item.rawValue).fontWeight(page == item ? .semibold : .medium)
                         Spacer()
                         if page == item { Circle().fill(Color.accent).frame(width: 5, height: 5) }
-                    }.padding(.horizontal, 15).frame(height: 44)
+                    }.padding(.horizontal, 15)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
                         .foregroundStyle(page == item ? Color.accent : Color.muted)
-                        .background(page == item ? Color.accent.opacity(0.085) : .clear, in: RoundedRectangle(cornerRadius: 10))
-                }.buttonStyle(.plain).padding(.horizontal, 13).padding(.bottom, 5)
+                        .background(page == item ? Color.accent.opacity(0.085) : (hoveredPage == item ? Color.canvas : .clear), in: RoundedRectangle(cornerRadius: 10))
+                }
+                .buttonStyle(.plain)
+                .onHover { inside in
+                    if inside { hoveredPage = item }
+                    else if hoveredPage == item { hoveredPage = nil }
+                }
+                .padding(.horizontal, 13).padding(.bottom, 5)
             }
             Spacer()
             VStack(alignment: .leading, spacing: 11) {
